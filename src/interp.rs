@@ -27,6 +27,34 @@ pub fn step(cpu: &mut crate::cpu::Cpu, mem: &mut crate::memory::GuestMemory) -> 
             cpu.write_gpr(rd, v);
             cpu.pc = npc;
         }
+        crate::decode::Instr::Addw { rd, rs1, rs2 } => {
+            let v = (cpu.read_gpr(rs1) as i32).wrapping_add(cpu.read_gpr(rs2) as i32) as i64 as u64;
+            cpu.write_gpr(rd, v);
+            cpu.pc = npc;
+        }
+        crate::decode::Instr::Subw { rd, rs1, rs2 } => {
+            let v = (cpu.read_gpr(rs1) as i32).wrapping_sub(cpu.read_gpr(rs2) as i32) as i64 as u64;
+            cpu.write_gpr(rd, v);
+            cpu.pc = npc;
+        }
+        crate::decode::Instr::Sllw { rd, rs1, rs2 } => {
+            let sh = cpu.read_gpr(rs2) & 0x1f;
+            let v = ((cpu.read_gpr(rs1) as u32) << sh) as i32 as i64 as u64;
+            cpu.write_gpr(rd, v);
+            cpu.pc = npc;
+        }
+        crate::decode::Instr::Srlw { rd, rs1, rs2 } => {
+            let sh = cpu.read_gpr(rs2) & 0x1f;
+            let v = ((cpu.read_gpr(rs1) as u32) >> sh) as i32 as i64 as u64;
+            cpu.write_gpr(rd, v);
+            cpu.pc = npc;
+        }
+        crate::decode::Instr::Sraw { rd, rs1, rs2 } => {
+            let sh = cpu.read_gpr(rs2) & 0x1f;
+            let v = ((cpu.read_gpr(rs1) as i32) >> sh) as i64 as u64;
+            cpu.write_gpr(rd, v);
+            cpu.pc = npc;
+        }
         crate::decode::Instr::Mulw { rd, rs1, rs2 } => {
             let v =
                 ((cpu.read_gpr(rs1) as i32).wrapping_mul(cpu.read_gpr(rs2) as i32)) as i64 as u64;
