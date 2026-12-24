@@ -88,6 +88,93 @@ pub fn translate_block(
                     ctx.gen_set_gpr_i64(rd, t5);
                 }
             }
+            crate::decode::Instr::Addw { rd, rs1, rs2 } => {
+                if rd != 0 {
+                    let t1 = ctx.new_temp();
+                    ctx.gen_get_gpr_i64(t1, rs1);
+                    let t2 = ctx.new_temp();
+                    ctx.gen_get_gpr_i64(t2, rs2);
+                    let t3 = ctx.new_temp();
+                    ctx.gen_add_i64(t3, t1, t2);
+                    // sign extend 32->64 for *w
+                    let t4 = ctx.new_temp();
+                    ctx.gen_shl_i64(t4, t3, ctx.new_const(32));
+                    let t5 = ctx.new_temp();
+                    ctx.gen_sar_i64(t5, t4, ctx.new_const(32));
+                    ctx.gen_set_gpr_i64(rd, t5);
+                }
+            }
+            crate::decode::Instr::Subw { rd, rs1, rs2 } => {
+                if rd != 0 {
+                    let t1 = ctx.new_temp();
+                    ctx.gen_get_gpr_i64(t1, rs1);
+                    let t2 = ctx.new_temp();
+                    ctx.gen_get_gpr_i64(t2, rs2);
+                    let t3 = ctx.new_temp();
+                    ctx.gen_sub_i64(t3, t1, t2);
+                    let t4 = ctx.new_temp();
+                    ctx.gen_shl_i64(t4, t3, ctx.new_const(32));
+                    let t5 = ctx.new_temp();
+                    ctx.gen_sar_i64(t5, t4, ctx.new_const(32));
+                    ctx.gen_set_gpr_i64(rd, t5);
+                }
+            }
+            crate::decode::Instr::Sllw { rd, rs1, rs2 } => {
+                if rd != 0 {
+                    let t1 = ctx.new_temp();
+                    ctx.gen_get_gpr_i64(t1, rs1);
+                    let t2 = ctx.new_temp();
+                    ctx.gen_get_gpr_i64(t2, rs2);
+                    // only the low five bits of rs2 give the shift amount
+                    let tsh = ctx.new_temp();
+                    ctx.gen_and_i64(tsh, t2, ctx.new_const(0x1f));
+                    let t3 = ctx.new_temp();
+                    ctx.gen_shl_i64(t3, t1, tsh);
+                    let t4 = ctx.new_temp();
+                    ctx.gen_shl_i64(t4, t3, ctx.new_const(32));
+                    let t5 = ctx.new_temp();
+                    ctx.gen_sar_i64(t5, t4, ctx.new_const(32));
+                    ctx.gen_set_gpr_i64(rd, t5);
+                }
+            }
+            crate::decode::Instr::Srlw { rd, rs1, rs2 } => {
+                if rd != 0 {
+                    let t1 = ctx.new_temp();
+                    ctx.gen_get_gpr_i64(t1, rs1);
+                    // the value shifted is the zero-extended low word of rs1
+                    let tlow = ctx.new_temp();
+                    ctx.gen_and_i64(tlow, t1, ctx.new_const(0xffff_ffff));
+                    let t2 = ctx.new_temp();
+                    ctx.gen_get_gpr_i64(t2, rs2);
+                    let tsh = ctx.new_temp();
+                    ctx.gen_and_i64(tsh, t2, ctx.new_const(0x1f));
+                    let t3 = ctx.new_temp();
+                    ctx.gen_shr_i64(t3, tlow, tsh);
+                    let t4 = ctx.new_temp();
+                    ctx.gen_shl_i64(t4, t3, ctx.new_const(32));
+                    let t5 = ctx.new_temp();
+                    ctx.gen_sar_i64(t5, t4, ctx.new_const(32));
+                    ctx.gen_set_gpr_i64(rd, t5);
+                }
+            }
+            crate::decode::Instr::Sraw { rd, rs1, rs2 } => {
+                if rd != 0 {
+                    let t1 = ctx.new_temp();
+                    ctx.gen_get_gpr_i64(t1, rs1);
+                    // the value shifted is the sign-extended low word of rs1
+                    let tup = ctx.new_temp();
+                    ctx.gen_shl_i64(tup, t1, ctx.new_const(32));
+                    let tlow = ctx.new_temp();
+                    ctx.gen_sar_i64(tlow, tup, ctx.new_const(32));
+                    let t2 = ctx.new_temp();
+                    ctx.gen_get_gpr_i64(t2, rs2);
+                    let tsh = ctx.new_temp();
+                    ctx.gen_and_i64(tsh, t2, ctx.new_const(0x1f));
+                    let t3 = ctx.new_temp();
+                    ctx.gen_sar_i64(t3, tlow, tsh);
+                    ctx.gen_set_gpr_i64(rd, t3);
+                }
+            }
             crate::decode::Instr::Mulw { rd, rs1, rs2 } => {
                 if rd != 0 {
                     let t1 = ctx.new_temp();
