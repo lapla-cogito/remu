@@ -89,6 +89,10 @@ pub fn all() -> Vec<crate::program::Program> {
         asm("stack_align", exits(42, b"")),
         asm("auxv", exits(42, b"")),
         asm("stderr", exits(42, b"OUT\n")),
+        asm(
+            "write_large",
+            exits(42, &[b"A\n".as_slice(), &[b'B'; 4094]].concat())
+        ),
         asm("mmap", exits(42, b"")),
         c("hello", "hello", &[&C_FLAGS], exits(42, b"Hello RV64\n")),
         c("arith", "arith", &[&C_FLAGS], exits(42, b"OK\n")),
