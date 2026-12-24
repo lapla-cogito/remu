@@ -65,7 +65,7 @@ pub fn step(cpu: &mut crate::cpu::Cpu, mem: &mut crate::memory::GuestMemory) -> 
             let dividend = cpu.read_gpr(rs1) as i32;
             let divisor = cpu.read_gpr(rs2) as i32;
             let v = if divisor == 0 {
-                -1i32 as u32 as u64
+                u64::MAX
             } else if dividend == i32::MIN && divisor == -1 {
                 i32::MIN as u64
             } else {
@@ -77,7 +77,7 @@ pub fn step(cpu: &mut crate::cpu::Cpu, mem: &mut crate::memory::GuestMemory) -> 
         crate::decode::Instr::Divuw { rd, rs1, rs2 } => {
             let dividend = cpu.read_gpr(rs1) as u32;
             let divisor = cpu.read_gpr(rs2) as u32;
-            let v = dividend.checked_div(divisor).unwrap_or(u32::MAX) as u64;
+            let v = dividend.checked_div(divisor).unwrap_or(u32::MAX) as i32 as u64;
             cpu.write_gpr(rd, v);
             cpu.pc = npc;
         }
@@ -98,9 +98,9 @@ pub fn step(cpu: &mut crate::cpu::Cpu, mem: &mut crate::memory::GuestMemory) -> 
             let dividend = cpu.read_gpr(rs1) as u32;
             let divisor = cpu.read_gpr(rs2) as u32;
             let v = if divisor == 0 {
-                dividend as u64
+                dividend as i32 as u64
             } else {
-                (dividend % divisor) as u64
+                (dividend % divisor) as i32 as u64
             };
             cpu.write_gpr(rd, v);
             cpu.pc = npc;
@@ -1302,7 +1302,7 @@ pub fn step(cpu: &mut crate::cpu::Cpu, mem: &mut crate::memory::GuestMemory) -> 
         } => {
             let a = cpu.read_gpr(rs1);
             cpu.clear_reservation_if_overlap(a, 4);
-            let old = mem.read_u32(a)? as u64;
+            let old = mem.read_u32(a)? as i32 as u64;
             let v = cpu.read_gpr(rs2) as u32 as u64;
             let nv = if (old as u32) < (v as u32) {
                 old as u32
@@ -1338,7 +1338,7 @@ pub fn step(cpu: &mut crate::cpu::Cpu, mem: &mut crate::memory::GuestMemory) -> 
         } => {
             let a = cpu.read_gpr(rs1);
             cpu.clear_reservation_if_overlap(a, 4);
-            let old = mem.read_u32(a)? as u64;
+            let old = mem.read_u32(a)? as i32 as u64;
             let v = cpu.read_gpr(rs2) as u32 as u64;
             let nv = if (old as u32) > (v as u32) {
                 old as u32

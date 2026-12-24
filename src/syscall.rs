@@ -56,9 +56,12 @@ pub fn handle_ecall(
                 let data = mem.read_bytes(buf_addr, len)?;
                 let stdout = std::io::stdout();
                 let mut handle = stdout.lock();
-                let written = handle.write(&data)?;
+                // One `write` call on Rust's line-buffered stdout may accept only part of the
+                // data. The guest must not see that as a short write: Linux would not produce
+                // one here.
+                handle.write_all(&data)?;
                 let _ = handle.flush();
-                cpu.write_gpr(10, written as u64);
+                cpu.write_gpr(10, len as u64);
             } else {
                 cpu.write_gpr(10, u64::MAX);
             }
