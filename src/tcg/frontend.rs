@@ -1,20 +1,126 @@
+/// A translated run of guest instructions.
+pub struct Block {
+    pub ctx: crate::tcg::context::TcgContext,
+    /// Address of the instruction behind the block, where execution continues unless the
+    /// block itself determines another target.
+    pub end_pc: u64,
+    /// The block ends with fence.i: once it has run, earlier translations may be stale.
+    pub flush: bool,
+}
+
+/// Emits `sign_extend(src[31:0])` and returns the temporary holding it.
+fn sign_extend_word(
+    ctx: &mut crate::tcg::context::TcgContext,
+    src: crate::tcg::op::TcgArg,
+) -> crate::tcg::op::TcgArg {
+    let thigh = ctx.new_temp();
+    ctx.gen_shl_i64(thigh, src, ctx.new_const(32));
+    let tword = ctx.new_temp();
+    ctx.gen_sar_i64(tword, thigh, ctx.new_const(32));
+    tword
+}
+
+/// Emits `zero_extend(src[31:0])` and returns the temporary holding it.
+fn zero_extend_word(
+    ctx: &mut crate::tcg::context::TcgContext,
+    src: crate::tcg::op::TcgArg,
+) -> crate::tcg::op::TcgArg {
+    let tword = ctx.new_temp();
+    ctx.gen_and_i64(tword, src, ctx.new_const(0xffff_ffff));
+    tword
+}
+
+/// What an AMO instruction combines the value in memory and rs2 into.
+enum Amo {
+    Swap,
+    Add,
+    Xor,
+    And,
+    Or,
+    Min,
+    Max,
+    Minu,
+    Maxu,
+}
+
+/// Emits an AMO instruction: rd receives the value at the address in rs1, and that value is
+/// replaced by its combination with rs2. `word` selects a 32-bit memory operand instead of a
+/// 64-bit one.
+fn gen_amo(
+    ctx: &mut crate::tcg::context::TcgContext,
+    op: Amo,
+    word: bool,
+    rd: u8,
+    rs1: u8,
+    rs2: u8,
+) {
+    let taddr = ctx.new_temp();
+    ctx.gen_get_gpr_i64(taddr, rs1);
+    let tsrc = ctx.new_temp();
+    ctx.gen_get_gpr_i64(tsrc, rs2);
+    // A word is sign-extended when it is read, and only the low half is written back.
+    let told = ctx.new_temp();
+    if word {
+        ctx.gen_qemu_ld32_signed(told, taddr);
+    } else {
+        ctx.gen_qemu_ld64(told, taddr);
+    }
+    let tnew = ctx.new_temp();
+    match op {
+        Amo::Swap => ctx.gen_mov_i64(tnew, tsrc),
+        Amo::Add => ctx.gen_add_i64(tnew, told, tsrc),
+        Amo::Xor => ctx.gen_xor_i64(tnew, told, tsrc),
+        Amo::And => ctx.gen_and_i64(tnew, told, tsrc),
+        Amo::Or => ctx.gen_or_i64(tnew, told, tsrc),
+        Amo::Min | Amo::Max | Amo::Minu | Amo::Maxu => {
+            let unsigned = matches!(op, Amo::Minu | Amo::Maxu);
+            // Bring both operands into a form that a 64-bit comparison orders correctly.
+            let (told_cmp, tsrc_cmp) = match (word, unsigned) {
+                (false, _) => (told, tsrc),
+                (true, false) => (told, sign_extend_word(ctx, tsrc)),
+                (true, true) => (zero_extend_word(ctx, told), zero_extend_word(ctx, tsrc)),
+            };
+            // Keep the old value unless rs2 is the smaller, respectively larger, one.
+            ctx.gen_mov_i64(tnew, told);
+            let keep = ctx.new_label();
+            let greater_or_equal = if unsigned { 5 } else { 4 };
+            if matches!(op, Amo::Min | Amo::Minu) {
+                ctx.gen_brcond_i64(tsrc_cmp, told_cmp, greater_or_equal, keep);
+            } else {
+                ctx.gen_brcond_i64(told_cmp, tsrc_cmp, greater_or_equal, keep);
+            }
+            ctx.gen_mov_i64(tnew, tsrc);
+            ctx.gen_set_label(keep);
+        }
+    }
+    if word {
+        ctx.gen_qemu_st32(tnew, taddr);
+    } else {
+        ctx.gen_qemu_st64(tnew, taddr);
+    }
+    ctx.gen_set_gpr_i64(rd, told);
+}
+
+/// Translates the instructions starting at `start_pc` up to and including the first one that
+/// changes the control flow, but at most `max_insns` of them.
+///
+/// Fails if the instruction at `start_pc` itself cannot be translated. A later one only ends
+/// the block, so that the failure is reported when execution actually reaches it.
 pub fn translate_block(
     start_pc: u64,
     mem: &crate::memory::GuestMemory,
     max_insns: u32,
     trace: bool,
-) -> (crate::tcg::context::TcgContext, u64) {
+) -> anyhow::Result<Block> {
     let mut ctx = crate::tcg::context::TcgContext::new();
     let mut pc = start_pc;
     let mut count: u32 = 0;
+    let mut flush = false;
     loop {
         if count >= max_insns {
             break;
         }
-        let (ilen, instr) = match crate::decode::fetch_decode(mem, pc) {
-            Ok(v) => v,
-            Err(_) => break,
-        };
+        let (ilen, instr) = crate::decode::fetch_decode(mem, pc)?;
         if trace {
             println!("in_asm: {:#x}: {:?}", pc, instr);
         }
@@ -64,28 +170,21 @@ pub fn translate_block(
                 if rd != 0 {
                     let t1 = ctx.new_temp();
                     ctx.gen_get_gpr_i64(t1, rs1);
-                    let t2 = ctx.new_const(shamt as u64);
-                    let t3 = ctx.new_temp();
-                    ctx.gen_shr_i64(t3, t1, t2);
-                    let t4 = ctx.new_temp();
-                    ctx.gen_shl_i64(t4, t3, ctx.new_const(32));
-                    let t5 = ctx.new_temp();
-                    ctx.gen_sar_i64(t5, t4, ctx.new_const(32));
-                    ctx.gen_set_gpr_i64(rd, t5);
+                    let tword = zero_extend_word(&mut ctx, t1);
+                    let t2 = ctx.new_temp();
+                    ctx.gen_shr_i64(t2, tword, ctx.new_const(shamt as u64));
+                    let t3 = sign_extend_word(&mut ctx, t2);
+                    ctx.gen_set_gpr_i64(rd, t3);
                 }
             }
             crate::decode::Instr::Sraiw { rd, rs1, shamt } => {
                 if rd != 0 {
                     let t1 = ctx.new_temp();
                     ctx.gen_get_gpr_i64(t1, rs1);
-                    let t2 = ctx.new_const(shamt as u64);
-                    let t3 = ctx.new_temp();
-                    ctx.gen_sar_i64(t3, t1, t2);
-                    let t4 = ctx.new_temp();
-                    ctx.gen_shl_i64(t4, t3, ctx.new_const(32));
-                    let t5 = ctx.new_temp();
-                    ctx.gen_sar_i64(t5, t4, ctx.new_const(32));
-                    ctx.gen_set_gpr_i64(rd, t5);
+                    let tword = sign_extend_word(&mut ctx, t1);
+                    let t2 = ctx.new_temp();
+                    ctx.gen_sar_i64(t2, tword, ctx.new_const(shamt as u64));
+                    ctx.gen_set_gpr_i64(rd, t2);
                 }
             }
             crate::decode::Instr::Addw { rd, rs1, rs2 } => {
@@ -196,13 +295,12 @@ pub fn translate_block(
                     ctx.gen_get_gpr_i64(t1, rs1);
                     let t2 = ctx.new_temp();
                     ctx.gen_get_gpr_i64(t2, rs2);
+                    let ta = sign_extend_word(&mut ctx, t1);
+                    let tb = sign_extend_word(&mut ctx, t2);
                     let t3 = ctx.new_temp();
-                    ctx.gen_divs_i64(t3, t1, t2);
-                    let t4 = ctx.new_temp();
-                    ctx.gen_shl_i64(t4, t3, ctx.new_const(32));
-                    let t5 = ctx.new_temp();
-                    ctx.gen_sar_i64(t5, t4, ctx.new_const(32));
-                    ctx.gen_set_gpr_i64(rd, t5);
+                    ctx.gen_divs_i64(t3, ta, tb);
+                    let t4 = sign_extend_word(&mut ctx, t3);
+                    ctx.gen_set_gpr_i64(rd, t4);
                 }
             }
             crate::decode::Instr::Divuw { rd, rs1, rs2 } => {
@@ -211,13 +309,12 @@ pub fn translate_block(
                     ctx.gen_get_gpr_i64(t1, rs1);
                     let t2 = ctx.new_temp();
                     ctx.gen_get_gpr_i64(t2, rs2);
+                    let ta = zero_extend_word(&mut ctx, t1);
+                    let tb = zero_extend_word(&mut ctx, t2);
                     let t3 = ctx.new_temp();
-                    ctx.gen_divu_i64(t3, t1, t2);
-                    let t4 = ctx.new_temp();
-                    ctx.gen_shl_i64(t4, t3, ctx.new_const(32));
-                    let t5 = ctx.new_temp();
-                    ctx.gen_sar_i64(t5, t4, ctx.new_const(32));
-                    ctx.gen_set_gpr_i64(rd, t5);
+                    ctx.gen_divu_i64(t3, ta, tb);
+                    let t4 = sign_extend_word(&mut ctx, t3);
+                    ctx.gen_set_gpr_i64(rd, t4);
                 }
             }
             crate::decode::Instr::Remw { rd, rs1, rs2 } => {
@@ -226,13 +323,12 @@ pub fn translate_block(
                     ctx.gen_get_gpr_i64(t1, rs1);
                     let t2 = ctx.new_temp();
                     ctx.gen_get_gpr_i64(t2, rs2);
+                    let ta = sign_extend_word(&mut ctx, t1);
+                    let tb = sign_extend_word(&mut ctx, t2);
                     let t3 = ctx.new_temp();
-                    ctx.gen_rems_i64(t3, t1, t2);
-                    let t4 = ctx.new_temp();
-                    ctx.gen_shl_i64(t4, t3, ctx.new_const(32));
-                    let t5 = ctx.new_temp();
-                    ctx.gen_sar_i64(t5, t4, ctx.new_const(32));
-                    ctx.gen_set_gpr_i64(rd, t5);
+                    ctx.gen_rems_i64(t3, ta, tb);
+                    let t4 = sign_extend_word(&mut ctx, t3);
+                    ctx.gen_set_gpr_i64(rd, t4);
                 }
             }
             crate::decode::Instr::Remuw { rd, rs1, rs2 } => {
@@ -241,13 +337,12 @@ pub fn translate_block(
                     ctx.gen_get_gpr_i64(t1, rs1);
                     let t2 = ctx.new_temp();
                     ctx.gen_get_gpr_i64(t2, rs2);
+                    let ta = zero_extend_word(&mut ctx, t1);
+                    let tb = zero_extend_word(&mut ctx, t2);
                     let t3 = ctx.new_temp();
-                    ctx.gen_remu_i64(t3, t1, t2);
-                    let t4 = ctx.new_temp();
-                    ctx.gen_shl_i64(t4, t3, ctx.new_const(32));
-                    let t5 = ctx.new_temp();
-                    ctx.gen_sar_i64(t5, t4, ctx.new_const(32));
-                    ctx.gen_set_gpr_i64(rd, t5);
+                    ctx.gen_remu_i64(t3, ta, tb);
+                    let t4 = sign_extend_word(&mut ctx, t3);
+                    ctx.gen_set_gpr_i64(rd, t4);
                 }
             }
             crate::decode::Instr::Add { rd, rs1, rs2 } => {
@@ -699,7 +794,7 @@ pub fn translate_block(
                 break;
             }
             crate::decode::Instr::Ecall => {
-                ctx.gen_call(0, 0);
+                ctx.gen_call(0, pc);
                 pc = after_pc;
                 break;
             }
@@ -807,7 +902,9 @@ pub fn translate_block(
                 ctx.gen_add_i64(taddr, trs, timm);
                 let td = ctx.new_temp();
                 ctx.gen_qemu_ld32_unsigned(td, taddr);
-                ctx.gen_set_fpr_i64(rd, td);
+                let tboxed = ctx.new_temp();
+                ctx.gen_or_i64(tboxed, td, ctx.new_const(0xffff_ffff_0000_0000));
+                ctx.gen_set_fpr_i64(rd, tboxed);
             }
             crate::decode::Instr::Fld { rd, rs1, imm } => {
                 let taddr = ctx.new_temp();
@@ -1409,562 +1506,132 @@ pub fn translate_block(
                 ctx.gen_fclass_d(td, t1);
                 ctx.gen_set_gpr_i64(rd, td);
             }
-            crate::decode::Instr::LrW {
-                rd,
-                rs1,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let tval = ctx.new_temp();
-                    ctx.gen_lr_w(tval, taddr);
-                    ctx.gen_set_gpr_i64(rd, tval);
-                }
+            crate::decode::Instr::LrW { rd, rs1, .. } => {
+                let taddr = ctx.new_temp();
+                ctx.gen_get_gpr_i64(taddr, rs1);
+                let tval = ctx.new_temp();
+                ctx.gen_lr_w(tval, taddr);
+                ctx.gen_set_gpr_i64(rd, tval);
             }
-            crate::decode::Instr::LrD {
-                rd,
-                rs1,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let tval = ctx.new_temp();
-                    ctx.gen_lr_d(tval, taddr);
-                    ctx.gen_set_gpr_i64(rd, tval);
-                }
+            crate::decode::Instr::LrD { rd, rs1, .. } => {
+                let taddr = ctx.new_temp();
+                ctx.gen_get_gpr_i64(taddr, rs1);
+                let tval = ctx.new_temp();
+                ctx.gen_lr_d(tval, taddr);
+                ctx.gen_set_gpr_i64(rd, tval);
             }
-            crate::decode::Instr::ScW {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let tval = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tval, rs2);
-                    let tsucc = ctx.new_temp();
-                    ctx.gen_sc_w(tsucc, taddr, tval);
-                    ctx.gen_set_gpr_i64(rd, tsucc);
-                }
+            crate::decode::Instr::ScW { rd, rs1, rs2, .. } => {
+                let taddr = ctx.new_temp();
+                ctx.gen_get_gpr_i64(taddr, rs1);
+                let tval = ctx.new_temp();
+                ctx.gen_get_gpr_i64(tval, rs2);
+                let tfail = ctx.new_temp();
+                ctx.gen_sc_w(tfail, taddr, tval);
+                ctx.gen_set_gpr_i64(rd, tfail);
             }
-            crate::decode::Instr::ScD {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let tval = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tval, rs2);
-                    let tsucc = ctx.new_temp();
-                    ctx.gen_sc_d(tsucc, taddr, tval);
-                    ctx.gen_set_gpr_i64(rd, tsucc);
-                }
+            crate::decode::Instr::ScD { rd, rs1, rs2, .. } => {
+                let taddr = ctx.new_temp();
+                ctx.gen_get_gpr_i64(taddr, rs1);
+                let tval = ctx.new_temp();
+                ctx.gen_get_gpr_i64(tval, rs2);
+                let tfail = ctx.new_temp();
+                ctx.gen_sc_d(tfail, taddr, tval);
+                ctx.gen_set_gpr_i64(rd, tfail);
             }
-            crate::decode::Instr::AmoSwapW {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld32_signed(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    ctx.gen_qemu_st32(tv, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoSwapW { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Swap, true, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoSwapD {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld64(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    ctx.gen_qemu_st64(tv, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoSwapD { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Swap, false, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoAddW {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld32_signed(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_add_i64(tres, told, tv);
-                    ctx.gen_qemu_st32(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoAddW { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Add, true, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoAddD {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld64(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_add_i64(tres, told, tv);
-                    ctx.gen_qemu_st64(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoAddD { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Add, false, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoXorW {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld32_signed(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_xor_i64(tres, told, tv);
-                    ctx.gen_qemu_st32(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoXorW { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Xor, true, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoXorD {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld64(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_xor_i64(tres, told, tv);
-                    ctx.gen_qemu_st64(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoXorD { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Xor, false, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoAndW {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld32_signed(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_and_i64(tres, told, tv);
-                    ctx.gen_qemu_st32(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoAndW { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::And, true, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoAndD {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld64(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_and_i64(tres, told, tv);
-                    ctx.gen_qemu_st64(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoAndD { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::And, false, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoOrW {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld32_signed(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_or_i64(tres, told, tv);
-                    ctx.gen_qemu_st32(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoOrW { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Or, true, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoOrD {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld64(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_or_i64(tres, told, tv);
-                    ctx.gen_qemu_st64(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoOrD { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Or, false, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoMinW {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld32_signed(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tcmp = ctx.new_temp();
-                    ctx.gen_set_cond_i64(tcmp, tv, told, 2);
-                    let tneg = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg, ctx.new_const(0), tcmp);
-                    let t1 = ctx.new_temp();
-                    ctx.gen_and_i64(t1, told, tneg);
-                    let tn = ctx.new_temp();
-                    ctx.gen_xor_i64(tn, tcmp, ctx.new_const(1));
-                    let tneg2 = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg2, ctx.new_const(0), tn);
-                    let t2 = ctx.new_temp();
-                    ctx.gen_and_i64(t2, tv, tneg2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_or_i64(tres, t1, t2);
-                    ctx.gen_qemu_st32(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoMinW { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Min, true, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoMinD {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld64(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tcmp = ctx.new_temp();
-                    ctx.gen_set_cond_i64(tcmp, tv, told, 2);
-                    let tneg = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg, ctx.new_const(0), tcmp);
-                    let t1 = ctx.new_temp();
-                    ctx.gen_and_i64(t1, told, tneg);
-                    let tn = ctx.new_temp();
-                    ctx.gen_xor_i64(tn, tcmp, ctx.new_const(1));
-                    let tneg2 = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg2, ctx.new_const(0), tn);
-                    let t2 = ctx.new_temp();
-                    ctx.gen_and_i64(t2, tv, tneg2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_or_i64(tres, t1, t2);
-                    ctx.gen_qemu_st64(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoMinD { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Min, false, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoMaxW {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld32_signed(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tcmp = ctx.new_temp();
-                    ctx.gen_set_cond_i64(tcmp, tv, told, 2);
-                    let tneg = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg, ctx.new_const(0), tcmp);
-                    let t1 = ctx.new_temp();
-                    ctx.gen_and_i64(t1, told, tneg);
-                    let tn = ctx.new_temp();
-                    ctx.gen_xor_i64(tn, tcmp, ctx.new_const(1));
-                    let tneg2 = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg2, ctx.new_const(0), tn);
-                    let t2 = ctx.new_temp();
-                    ctx.gen_and_i64(t2, tv, tneg2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_or_i64(tres, t1, t2);
-                    ctx.gen_qemu_st32(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoMaxW { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Max, true, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoMaxD {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld64(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tcmp = ctx.new_temp();
-                    ctx.gen_set_cond_i64(tcmp, tv, told, 2);
-                    let tneg = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg, ctx.new_const(0), tcmp);
-                    let t1 = ctx.new_temp();
-                    ctx.gen_and_i64(t1, told, tneg);
-                    let tn = ctx.new_temp();
-                    ctx.gen_xor_i64(tn, tcmp, ctx.new_const(1));
-                    let tneg2 = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg2, ctx.new_const(0), tn);
-                    let t2 = ctx.new_temp();
-                    ctx.gen_and_i64(t2, tv, tneg2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_or_i64(tres, t1, t2);
-                    ctx.gen_qemu_st64(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoMaxD { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Max, false, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoMinuW {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld32_unsigned(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tcmp = ctx.new_temp();
-                    ctx.gen_set_cond_i64(tcmp, tv, told, 3);
-                    let tneg = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg, ctx.new_const(0), tcmp);
-                    let t1 = ctx.new_temp();
-                    ctx.gen_and_i64(t1, told, tneg);
-                    let tn = ctx.new_temp();
-                    ctx.gen_xor_i64(tn, tcmp, ctx.new_const(1));
-                    let tneg2 = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg2, ctx.new_const(0), tn);
-                    let t2 = ctx.new_temp();
-                    ctx.gen_and_i64(t2, tv, tneg2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_or_i64(tres, t1, t2);
-                    ctx.gen_qemu_st32(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoMinuW { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Minu, true, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoMinuD {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld64(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tcmp = ctx.new_temp();
-                    ctx.gen_set_cond_i64(tcmp, tv, told, 3);
-                    let tneg = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg, ctx.new_const(0), tcmp);
-                    let t1 = ctx.new_temp();
-                    ctx.gen_and_i64(t1, told, tneg);
-                    let tn = ctx.new_temp();
-                    ctx.gen_xor_i64(tn, tcmp, ctx.new_const(1));
-                    let tneg2 = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg2, ctx.new_const(0), tn);
-                    let t2 = ctx.new_temp();
-                    ctx.gen_and_i64(t2, tv, tneg2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_or_i64(tres, t1, t2);
-                    ctx.gen_qemu_st64(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoMinuD { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Minu, false, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoMaxuW {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld32_unsigned(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tcmp = ctx.new_temp();
-                    ctx.gen_set_cond_i64(tcmp, tv, told, 3);
-                    let tneg = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg, ctx.new_const(0), tcmp);
-                    let t1 = ctx.new_temp();
-                    ctx.gen_and_i64(t1, told, tneg);
-                    let tn = ctx.new_temp();
-                    ctx.gen_xor_i64(tn, tcmp, ctx.new_const(1));
-                    let tneg2 = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg2, ctx.new_const(0), tn);
-                    let t2 = ctx.new_temp();
-                    ctx.gen_and_i64(t2, tv, tneg2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_or_i64(tres, t1, t2);
-                    ctx.gen_qemu_st32(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoMaxuW { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Maxu, true, rd, rs1, rs2);
             }
-            crate::decode::Instr::AmoMaxuD {
-                rd,
-                rs1,
-                rs2,
-                _aq: _,
-                _rl: _,
-            } => {
-                if rd != 0 {
-                    let taddr = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(taddr, rs1);
-                    let told = ctx.new_temp();
-                    ctx.gen_qemu_ld64(told, taddr);
-                    let tv = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tv, rs2);
-                    let tcmp = ctx.new_temp();
-                    ctx.gen_set_cond_i64(tcmp, tv, told, 3);
-                    let tneg = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg, ctx.new_const(0), tcmp);
-                    let t1 = ctx.new_temp();
-                    ctx.gen_and_i64(t1, told, tneg);
-                    let tn = ctx.new_temp();
-                    ctx.gen_xor_i64(tn, tcmp, ctx.new_const(1));
-                    let tneg2 = ctx.new_temp();
-                    ctx.gen_sub_i64(tneg2, ctx.new_const(0), tn);
-                    let t2 = ctx.new_temp();
-                    ctx.gen_and_i64(t2, tv, tneg2);
-                    let tres = ctx.new_temp();
-                    ctx.gen_or_i64(tres, t1, t2);
-                    ctx.gen_qemu_st64(tres, taddr);
-                    ctx.gen_set_gpr_i64(rd, told);
-                }
+            crate::decode::Instr::AmoMaxuD { rd, rs1, rs2, .. } => {
+                gen_amo(&mut ctx, Amo::Maxu, false, rd, rs1, rs2);
             }
             crate::decode::Instr::CsrRW { rd, rs1, csr } => {
-                let told = ctx.new_temp();
-                ctx.gen_get_csr(told, csr);
-                ctx.gen_set_gpr_i64(rd, told);
                 let tval = ctx.new_temp();
                 ctx.gen_get_gpr_i64(tval, rs1);
-                ctx.gen_set_csr(csr, tval);
-            }
-            crate::decode::Instr::CsrRS { rd, rs1, csr } => {
                 let told = ctx.new_temp();
                 ctx.gen_get_csr(told, csr);
+                ctx.gen_set_csr(csr, tval);
                 ctx.gen_set_gpr_i64(rd, told);
+            }
+            crate::decode::Instr::CsrRS { rd, rs1, csr } => {
+                let tval = ctx.new_temp();
+                ctx.gen_get_gpr_i64(tval, rs1);
+                let told = ctx.new_temp();
+                ctx.gen_get_csr(told, csr);
                 if rs1 != 0 {
-                    let tval = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tval, rs1);
                     let tres = ctx.new_temp();
                     ctx.gen_or_i64(tres, told, tval);
                     ctx.gen_set_csr(csr, tres);
                 }
+                ctx.gen_set_gpr_i64(rd, told);
             }
             crate::decode::Instr::CsrRC { rd, rs1, csr } => {
+                let tval = ctx.new_temp();
+                ctx.gen_get_gpr_i64(tval, rs1);
                 let told = ctx.new_temp();
                 ctx.gen_get_csr(told, csr);
-                ctx.gen_set_gpr_i64(rd, told);
                 if rs1 != 0 {
-                    let tval = ctx.new_temp();
-                    ctx.gen_get_gpr_i64(tval, rs1);
                     let tnot = ctx.new_temp();
                     ctx.gen_xor_i64(tnot, tval, ctx.new_const(u64::MAX));
                     let tres = ctx.new_temp();
                     ctx.gen_and_i64(tres, told, tnot);
                     ctx.gen_set_csr(csr, tres);
                 }
+                ctx.gen_set_gpr_i64(rd, told);
             }
             crate::decode::Instr::CsrRWI { rd, zimm, csr } => {
                 let told = ctx.new_temp();
                 ctx.gen_get_csr(told, csr);
                 ctx.gen_set_gpr_i64(rd, told);
-                let tval = ctx.new_const(zimm as u64);
-                if zimm != 0 {
-                    ctx.gen_set_csr(csr, tval);
-                }
+                // Unlike csrrsi and csrrci, csrrwi writes even a zero immediate.
+                ctx.gen_set_csr(csr, ctx.new_const(zimm as u64));
             }
             crate::decode::Instr::CsrRSI { rd, zimm, csr } => {
                 let told = ctx.new_temp();
@@ -1998,7 +1665,17 @@ pub fn translate_block(
             crate::decode::Instr::Fence => {
                 // nop; fallthrough to the common pc = after_pc below
             }
-            crate::decode::Instr::Unknown(_) => {
+            crate::decode::Instr::FenceI => {
+                // The code behind this instruction may just have been written. End the block
+                // so that it is translated afresh, like everything else.
+                flush = true;
+                pc = after_pc;
+                break;
+            }
+            crate::decode::Instr::Unknown(raw) => {
+                if pc == start_pc {
+                    anyhow::bail!("unknown instruction {:#x} at pc {:#x}", raw, pc);
+                }
                 break;
             }
         }
@@ -2010,5 +1687,9 @@ pub fn translate_block(
             println!("op[{}]: {:?}", i, op);
         }
     }
-    (ctx, pc)
+    Ok(Block {
+        ctx,
+        end_pc: pc,
+        flush,
+    })
 }

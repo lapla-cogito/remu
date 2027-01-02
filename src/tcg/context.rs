@@ -510,10 +510,11 @@ impl TcgContext {
         });
     }
 
-    pub fn gen_call(&mut self, helper: u64, num_args: u32) {
+    /// Calls a helper on behalf of the guest instruction at `pc`. Helper 0 performs an ecall.
+    pub fn gen_call(&mut self, helper: u64, pc: u64) {
         let mut args = smallvec::SmallVec::new();
         args.push(crate::tcg::op::TcgArg::Const(helper));
-        args.push(crate::tcg::op::TcgArg::Const(num_args as u64));
+        args.push(crate::tcg::op::TcgArg::Const(pc));
         self.ops.push(crate::tcg::op::TcgOp {
             opc: crate::tcg::op::TcgOpcode::Call,
             args,

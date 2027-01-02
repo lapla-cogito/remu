@@ -6,8 +6,9 @@ mod memory;
 mod syscall;
 mod tcg;
 
-type TcgTbCache = hashbrown::HashMap<u64, (crate::tcg::context::TcgContext, u64)>;
-type JitTbCache = hashbrown::HashMap<u64, (dynasmrt::ExecutableBuffer, u64)>;
+type TcgTbCache = hashbrown::HashMap<u64, crate::tcg::frontend::Block>;
+/// Compiled blocks, each with the flag that running it makes earlier translations stale.
+type JitTbCache = hashbrown::HashMap<u64, (dynasmrt::ExecutableBuffer, bool)>;
 
 #[derive(clap::Parser)]
 #[command(version, about = "remu - RISC-V rv64gc emulator with TCG")]
@@ -30,7 +31,6 @@ fn main() -> anyhow::Result<()> {
     if args.trace {
         println!("trace: entry {:#x}", cpu.pc);
     }
-    let mut steps: u64 = 0;
     let mut tcg_cache: TcgTbCache = hashbrown::HashMap::new();
     let mut jit_cache: JitTbCache = hashbrown::HashMap::new();
     loop {
@@ -41,34 +41,33 @@ fn main() -> anyhow::Result<()> {
             if args.trace {
                 println!("trace: TB {:#x}", block_start);
             }
-            let (ctx, end_pc) = if let Some(entry) = tcg_cache.get(&block_start) {
-                (&entry.0, entry.1)
+            let block = if let Some(block) = tcg_cache.get(&block_start) {
+                block
             } else {
-                let translated =
-                    crate::tcg::frontend::translate_block(block_start, &mem, 64, args.trace);
-                tcg_cache.insert(block_start, translated);
-                let entry = tcg_cache.get(&block_start).expect("just inserted");
-                (&entry.0, entry.1)
+                let block =
+                    crate::tcg::frontend::translate_block(block_start, &mem, 64, args.trace)?;
+                tcg_cache.insert(block_start, block);
+                tcg_cache.get(&block_start).expect("just inserted")
             };
-            let next_pc = crate::tcg::backend::execute_tcg(ctx, &mut cpu, &mut mem);
-            cpu.pc = next_pc.unwrap_or(end_pc);
-            if cpu.pc == block_start {
-                return Ok(());
+            let next_pc = crate::tcg::backend::execute_tcg(&block.ctx, &mut cpu, &mut mem)?;
+            cpu.pc = next_pc.unwrap_or(block.end_pc);
+            if block.flush {
+                tcg_cache.clear();
             }
         } else if args.mode == "jit" {
             let block_start = cpu.pc;
             if args.trace {
                 println!("trace: TB {:#x}", block_start);
             }
-            let buf = if let Some(entry) = jit_cache.get(&block_start) {
-                &entry.0
+            let (buf, flush) = if let Some(entry) = jit_cache.get(&block_start) {
+                (&entry.0, entry.1)
             } else {
-                let translated =
-                    crate::tcg::frontend::translate_block(block_start, &mem, 64, args.trace);
-                let b = crate::tcg::jit::compile(&translated.0, translated.1, args.trace)?;
-                jit_cache.insert(block_start, (b, translated.1));
+                let block =
+                    crate::tcg::frontend::translate_block(block_start, &mem, 64, args.trace)?;
+                let b = crate::tcg::jit::compile(&block.ctx, block.end_pc, args.trace)?;
+                jit_cache.insert(block_start, (b, block.flush));
                 let entry = jit_cache.get(&block_start).expect("just inserted");
-                &entry.0
+                (&entry.0, entry.1)
             };
             let f: extern "C" fn(*mut u64, *mut u64, *mut u8) -> u64 =
                 unsafe { std::mem::transmute(buf.as_ptr()) };
@@ -77,15 +76,11 @@ fn main() -> anyhow::Result<()> {
             let mem_base = mem.mem_ptr();
             let next_pc = f(gpr, fpr, mem_base);
             cpu.pc = next_pc;
-            if cpu.pc == block_start {
-                return Ok(());
+            if flush {
+                jit_cache.clear();
             }
         } else {
             anyhow::bail!("only interp, tcg-interp and jit modes supported");
-        }
-        steps += 1;
-        if steps > 10_000_000 {
-            anyhow::bail!("step limit");
         }
     }
 }
