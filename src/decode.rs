@@ -819,6 +819,7 @@ pub enum Instr {
     },
     Mret,
     Fence,
+    FenceI,
     Ecall,
     Unknown(u32),
 }
@@ -1008,10 +1009,11 @@ pub fn decode(raw: u32) -> Instr {
             }
         }
         0x0f => {
-            // MISC-MEM: FENCE and FENCE.I (nops in this model). Their remaining fields are
-            // reserved for finer-grained fences and have to be ignored.
+            // MISC-MEM: FENCE and FENCE.I. Their remaining fields are reserved for
+            // finer-grained fences and have to be ignored.
             match funct3 {
-                0 | 1 => Instr::Fence,
+                0 => Instr::Fence,
+                1 => Instr::FenceI,
                 _ => Instr::Unknown(raw),
             }
         }
@@ -1753,10 +1755,10 @@ mod tests {
     fn jumps_and_fences() {
         assert_decodes(&[
             (0x008500e7, "Jalr { rd: 1, rs1: 10, imm: 8 }"),
-            (0x0ff0000f, "Fence"), // fence iorw, iorw
-            (0x0000100f, "Fence"), // fence.i
-            (0xe023030f, "Fence"), // fence with reserved fields set
-            (0xffff970f, "Fence"), // fence.i with reserved fields set
+            (0x0ff0000f, "Fence"),  // fence iorw, iorw
+            (0x0000100f, "FenceI"), // fence.i
+            (0xe023030f, "Fence"),  // fence with reserved fields set
+            (0xffff970f, "FenceI"), // fence.i with reserved fields set
         ]);
         assert_unknown(&[0x000510e7]); // jalr with a non-zero funct3
     }

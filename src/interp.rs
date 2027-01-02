@@ -1387,7 +1387,7 @@ pub fn step(cpu: &mut crate::cpu::Cpu, mem: &mut crate::memory::GuestMemory) -> 
             cpu.mstatus &= !(3u64 << 11);
             cpu.pc = cpu.mepc;
         }
-        crate::decode::Instr::Fence => {
+        crate::decode::Instr::Fence | crate::decode::Instr::FenceI => {
             cpu.pc = npc;
         }
         crate::decode::Instr::CsrRW { rd, rs1, csr } => {

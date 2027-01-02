@@ -74,6 +74,7 @@ pub fn all() -> Vec<crate::program::Program> {
         asm("atomic", exits(42, b"")),
         asm_machine_mode("mret", exits(42, b"")),
         asm_machine_mode("trap_ecall", exits(42, b"")),
+        asm_machine_mode("trap_return", exits(42, b"")),
         // Translation block shapes.
         asm("loop_self", exits(42, b"")),
         asm("long_block", exits(70, b"")),
